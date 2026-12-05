@@ -85,9 +85,13 @@ target_include_directories(${DMOD_MODULE_NAME}_if INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# To depend on another module's headers, use:
-#   dmod_link_modules(${DMOD_MODULE_NAME}
-#       other_module@1.0
-#   )
+# The HTTP/HTTPS engine is dmhttp (redirects, chunked framing, deadlines,
+# verified TLS through dmtls); dmcurl is the libcurl-style facade on top of
+# it. Listing it here puts it in dmcurl.dmd, so dmf-get installs it together
+# with dmcurl - the same way dmdns is pulled in by the modules that use it.
+dmod_link_modules(${DMOD_MODULE_NAME}
+    dmhttp
+    dmtls
+)
 enable_testing()
 add_subdirectory(tests)
