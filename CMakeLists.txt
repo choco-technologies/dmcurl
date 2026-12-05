@@ -55,7 +55,7 @@ set(DMOD_MODULE_NAME        dmcurl)
 set(DMOD_AUTHOR_NAME        "Patryk Kubiak")
 
 # Stack size for the module (should be integer)
-set(DMOD_STACK_SIZE         1024)
+set(DMOD_STACK_SIZE         16384)
 
 # Path to the .dmr file - enables release package creation in build/packages/
 set(DMOD_DMR_PATH           ${CMAKE_CURRENT_SOURCE_DIR}/dmcurl.dmr)
@@ -66,6 +66,18 @@ set(DMOD_MAL_IMPLS          )
 # List of DIF interfaces implemented by this module (leave empty if none)
 set(DMOD_DIF_IMPLS          )
 
+# The built-in platform (dmtcp + dmdns + dmrng) can be left out; the application
+# then supplies its own with dmcurl_set_platform() before the first transfer.
+option(DMCURL_WITH_DMTCP "Build the built-in dmtcp/dmdns platform" ON)
+set(DMCURL_DEFAULT_CA_FILE "/etc/ssl/cert.pem" CACHE STRING
+    "CA bundle used for HTTPS when DMCURLOPT_CAINFO is not set")
+
+if(DMCURL_WITH_DMTCP)
+    set(DMCURL_PLATFORM_SOURCE src/dmcurl_net.c)
+else()
+    set(DMCURL_PLATFORM_SOURCE src/dmcurl_net_none.c)
+endif()
+
 #
 #   dmod_add_library - create a library module
 #   it has the same signature as add_library
@@ -75,10 +87,16 @@ set(DMOD_DIF_IMPLS          )
 dmod_add_library(${DMOD_MODULE_NAME} ${DMOD_MODULE_VERSION}
     # List of source files - can include C and C++ files
     src/dmcurl.c
+    ${DMCURL_PLATFORM_SOURCE}
 )
 
 target_include_directories(${DMOD_MODULE_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_definitions(${DMOD_MODULE_NAME} PRIVATE
+    DMCURL_DEFAULT_CA_FILE="${DMCURL_DEFAULT_CA_FILE}"
 )
 
 target_include_directories(${DMOD_MODULE_NAME}_if INTERFACE
@@ -89,9 +107,22 @@ target_include_directories(${DMOD_MODULE_NAME}_if INTERFACE
 # verified TLS through dmtls); dmcurl is the libcurl-style facade on top of
 # it. Listing it here puts it in dmcurl.dmd, so dmf-get installs it together
 # with dmcurl - the same way dmdns is pulled in by the modules that use it.
-dmod_link_modules(${DMOD_MODULE_NAME}
-    dmhttp
-    dmtls
-)
+set(DMCURL_LINK_MODULES dmhttp dmtls dmosi)
+if(DMCURL_WITH_DMTCP)
+    list(APPEND DMCURL_LINK_MODULES dmtcp dmdns dmip dmroute dmnetif)
+endif()
+
+# TLS needs strong entropy and dmtls has no implicit source. The hardware RNG
+# driver (dmrng) is released per CPU family, so the built-in platform uses it only
+# where it exists; elsewhere HTTPS needs dmcurl_set_platform() with an entropy
+# callback (plain HTTP works regardless).
+set(DMCURL_DMRNG_FAMILIES stm32f4 stm32f7 esp32s3)
+if(DMCURL_WITH_DMTCP AND DMOD_CPU_FAMILY IN_LIST DMCURL_DMRNG_FAMILIES)
+    list(APPEND DMCURL_LINK_MODULES dmrng)
+    target_compile_definitions(${DMOD_MODULE_NAME} PRIVATE DMCURL_WITH_DMRNG=1)
+endif()
+
+dmod_link_modules(${DMOD_MODULE_NAME} ${DMCURL_LINK_MODULES})
+
 enable_testing()
 add_subdirectory(tests)
