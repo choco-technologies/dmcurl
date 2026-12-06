@@ -117,6 +117,12 @@ endif()
 # where it exists; elsewhere HTTPS needs dmcurl_set_platform() with an entropy
 # callback (plain HTTP works regardless).
 set(DMCURL_DMRNG_FAMILIES stm32f4 stm32f7 esp32s3)
+if(NOT DMOD_CPU_FAMILY AND DMOD_TOOLS_NAME MATCHES "/esp32s3$")
+    # The release builds are per architecture and do not set DMOD_CPU_FAMILY;
+    # for the ESP32-S3 the architecture is the family. Without this the module
+    # was built with no entropy source and HTTPS failed on the board.
+    set(DMOD_CPU_FAMILY esp32s3)
+endif()
 if(DMCURL_WITH_DMTCP AND DMOD_CPU_FAMILY IN_LIST DMCURL_DMRNG_FAMILIES)
     list(APPEND DMCURL_LINK_MODULES dmrng)
     target_compile_definitions(${DMOD_MODULE_NAME} PRIVATE DMCURL_WITH_DMRNG=1)

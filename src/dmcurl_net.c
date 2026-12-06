@@ -21,18 +21,70 @@
 
 struct adapter
 {
+    struct adapter* next;       /* the list of the live adapters (g_adapters) */
     dmip_addr_t     ip;
     dmtcp_conn_t    conn;
-    dmosi_mutex_t   lock;
     dmosi_semaphore_t ready;
     size_t          head;
     size_t          count;
     bool            started;
+    bool            connecting; /* dmtcp_connect() is running: its callbacks come before conn is known */
     bool            connected;
     bool            eof;
     bool            failed;
     uint8_t         rx[DMCURL_RX_CAPACITY];
 };
+
+/*
+ * The callbacks of dmtcp run on the thread of the network stack and keep the pointer they were registered with; one of them can
+ * be on its way (waiting for the lock) when the transfer closes and frees its adapter. So there is one lock for all adapters, which
+ * is never destroyed, and a callback gets to an adapter only through the list of the live ones (the pointer is compared, not
+ * dereferenced, until it is found there): a callback that comes after the adapter is gone finds nothing and does nothing.
+ * The same goes for a callback of a connection that the adapter has already left (it was closed and the adapter is used again).
+ */
+static dmosi_mutex_t g_lock = NULL;
+static struct adapter* g_adapters = NULL;
+
+static bool net_lock(void)
+{
+    if (g_lock == NULL)
+    {
+        Dmod_EnterCritical();
+        if (g_lock == NULL)
+        {
+            g_lock = dmosi_mutex_create(true);
+        }
+        Dmod_ExitCritical();
+    }
+    return g_lock != NULL && dmosi_mutex_lock(g_lock) == 0;
+}
+
+static void net_unlock(void)
+{
+    dmosi_mutex_unlock(g_lock);
+}
+
+/* Takes the lock and returns the adapter when it is alive and the connection is its (the lock is held then); NULL otherwise (no lock) */
+static struct adapter* adapter_enter(void* user, dmtcp_conn_t conn)
+{
+    if (!net_lock())
+    {
+        return NULL;
+    }
+    for (struct adapter* a = g_adapters; a != NULL; a = a->next)
+    {
+        if (a == user)
+        {
+            if (a->conn == conn || a->connecting)
+            {
+                return a;
+            }
+            break;
+        }
+    }
+    net_unlock();
+    return NULL;
+}
 
 static void wake(struct adapter* a)
 {
@@ -41,19 +93,23 @@ static void wake(struct adapter* a)
 
 static void on_established(dmtcp_conn_t conn, void* user)
 {
-    (void)conn;
-    struct adapter* a = user;
-    dmosi_mutex_lock(a->lock);
+    struct adapter* a = adapter_enter(user, conn);
+    if (a == NULL)
+    {
+        return;
+    }
     a->connected = true;
     wake(a);
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
 }
 
 static void on_data(dmtcp_conn_t conn, const uint8_t* bytes, size_t n, void* user)
 {
-    (void)conn;
-    struct adapter* a = user;
-    dmosi_mutex_lock(a->lock);
+    struct adapter* a = adapter_enter(user, conn);
+    if (a == NULL)
+    {
+        return;
+    }
     if (n == 0)
     {
         a->eof = true;
@@ -75,36 +131,45 @@ static void on_data(dmtcp_conn_t conn, const uint8_t* bytes, size_t n, void* use
         a->count += n;
     }
     wake(a);
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
 }
 
 static void on_writable(dmtcp_conn_t conn, size_t n, void* user)
 {
-    (void)conn;
     (void)n;
-    wake(user);
+    struct adapter* a = adapter_enter(user, conn);
+    if (a == NULL)
+    {
+        return;
+    }
+    wake(a);
+    net_unlock();
 }
 
 static void on_closed(dmtcp_conn_t conn, void* user)
 {
-    (void)conn;
-    struct adapter* a = user;
-    dmosi_mutex_lock(a->lock);
+    struct adapter* a = adapter_enter(user, conn);
+    if (a == NULL)
+    {
+        return;
+    }
     a->conn = NULL;
     a->eof = true;
     wake(a);
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
 }
 
 static void on_reset(dmtcp_conn_t conn, void* user)
 {
-    (void)conn;
-    struct adapter* a = user;
-    dmosi_mutex_lock(a->lock);
+    struct adapter* a = adapter_enter(user, conn);
+    if (a == NULL)
+    {
+        return;
+    }
     a->conn = NULL;
     a->failed = true;
     wake(a);
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
 }
 
 static void on_error(dmtcp_conn_t conn, int rc, void* user)
@@ -133,14 +198,9 @@ static void* adapter_create(void* user)
         return NULL;
     }
     memset(a, 0, sizeof(*a));
-    a->lock  = dmosi_mutex_create(true);
     a->ready = dmosi_semaphore_create(0, 1);
-    if (a->lock == NULL || a->ready == NULL)
+    if (a->ready == NULL || !net_lock())
     {
-        if (a->lock != NULL)
-        {
-            dmosi_mutex_destroy(a->lock);
-        }
         if (a->ready != NULL)
         {
             dmosi_semaphore_destroy(a->ready);
@@ -148,46 +208,65 @@ static void* adapter_create(void* user)
         Dmod_Free(a);
         return NULL;
     }
+    a->next = g_adapters;
+    g_adapters = a;
+    net_unlock();
     return a;
 }
 
+/* Leaves the connection (the callbacks of it are not accepted any more) and ends it - outside the lock: dmtcp may be calling back */
 static void adapter_close(void* adapter)
 {
     struct adapter* a = adapter;
-    dmosi_mutex_lock(a->lock);
-    if (a->conn != NULL)
-    {
-        dmtcp_conn_set_callbacks(a->conn, NULL, NULL);
-        dmtcp_abort(a->conn);
-        a->conn = NULL;
-    }
-    a->started = a->connected = a->eof = a->failed = false;
+    net_lock();
+    dmtcp_conn_t conn = a->conn;
+    a->conn = NULL;
+    a->started = a->connecting = a->connected = a->eof = a->failed = false;
     a->head = a->count = 0;
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
+    if (conn != NULL)
+    {
+        dmtcp_conn_set_callbacks(conn, NULL, NULL);
+        dmtcp_abort(conn);
+    }
 }
 
 static void adapter_destroy(void* adapter)
 {
     struct adapter* a = adapter;
     adapter_close(a);
+    net_lock();
+    for (struct adapter** p = &g_adapters; *p != NULL; p = &( *p )->next)
+    {
+        if (*p == a)
+        {
+            *p = a->next;
+            break;
+        }
+    }
+    net_unlock();
     dmosi_semaphore_destroy(a->ready);
-    dmosi_mutex_destroy(a->lock);
     Dmod_Free(a);
 }
 
 /* Resolves on the first call (blocking, bounded by dmdns's own timeouts), then
- * connects and reports DMCURL_IO_WANT_READ until the handshake completes. */
+ * connects and reports DMCURL_IO_WANT_READ until the handshake completes.
+ * The name is resolved outside the lock: the answer is handled on the thread of the network stack, which may be waiting for it. */
 static int adapter_open(void* adapter, const char* host, uint16_t port)
 {
     struct adapter* a = adapter;
-    dmosi_mutex_lock(a->lock);
-    if (!a->started)
+    net_lock();
+    bool first = !a->started;
+    a->started = true;
+    net_unlock();
+    if (first)
     {
-        a->started = true;
         dmip_addr_t* addresses = NULL;
         size_t count = 0;
         /* dmtcp has no IPv6 yet, so only A records are useful. */
-        if (dmdns_resolve(host, dmip_family_v4, &addresses, &count, 0) != 0 || count == 0)
+        bool resolved = dmdns_resolve(host, dmip_family_v4, &addresses, &count, 0) == 0 && count != 0;
+        net_lock();
+        if (!resolved)
         {
             a->failed = true;
         }
@@ -202,15 +281,20 @@ static int adapter_open(void* adapter, const char* host, uint16_t port)
             callbacks.on_closed      = closed_cb;
             callbacks.on_reset       = reset_cb;
             callbacks.on_error       = error_cb;
+            a->connecting = true;
             if (dmtcp_connect(&a->ip, port, 0, &callbacks, a, &a->conn) != 0)
             {
+                a->conn = NULL;
                 a->failed = true;
             }
+            a->connecting = false;
         }
+        net_unlock();
         Dmod_Free(addresses);
     }
+    net_lock();
     int rc = a->failed ? DMCURL_IO_ERROR : a->connected ? DMCURL_IO_OK : DMCURL_IO_WANT_READ;
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
     return rc;
 }
 
@@ -218,9 +302,9 @@ static int adapter_send(void* adapter, const uint8_t* bytes, size_t n, size_t* s
 {
     struct adapter* a = adapter;
     *sent = 0;
-    dmosi_mutex_lock(a->lock);
+    net_lock();
     int count = (a->failed || a->conn == NULL) ? -1 : dmtcp_send(a->conn, bytes, n);
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
     if (count < 0)
     {
         return DMCURL_IO_ERROR;
@@ -237,7 +321,7 @@ static int adapter_receive(void* adapter, uint8_t* bytes, size_t n, size_t* rece
 {
     struct adapter* a = adapter;
     *received = 0;
-    dmosi_mutex_lock(a->lock);
+    net_lock();
     int rc = DMCURL_IO_OK;
     if (a->failed)
     {
@@ -264,7 +348,7 @@ static int adapter_receive(void* adapter, uint8_t* bytes, size_t n, size_t* rece
     {
         rc = DMCURL_IO_WANT_READ;
     }
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
     return rc;
 }
 
@@ -273,7 +357,7 @@ static int adapter_receive(void* adapter, uint8_t* bytes, size_t n, size_t* rece
 static int adapter_wait(void* adapter, bool for_write, uint32_t timeout_ms)
 {
     struct adapter* a = adapter;
-    dmosi_mutex_lock(a->lock);
+    net_lock();
     bool failed = a->failed;
     bool ready = a->failed || a->eof;
     if (!for_write)
@@ -284,7 +368,7 @@ static int adapter_wait(void* adapter, bool for_write, uint32_t timeout_ms)
     {
         ready = ready || (a->conn != NULL && dmtcp_send_space(a->conn) > 0);
     }
-    dmosi_mutex_unlock(a->lock);
+    net_unlock();
     if (failed)
     {
         return -1;
